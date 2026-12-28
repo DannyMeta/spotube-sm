@@ -16984,10 +16984,18 @@ index 0000000..1440f47
 +    }
 +}
 diff --git a/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/welcome/WelcomeContent.kt b/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/welcome/WelcomeContent.kt
-index bf19ad2..98c928f 100644
+index bf19ad2..2ae5824 100644
 --- a/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/welcome/WelcomeContent.kt
 +++ b/composeApp/src/commonMain/kotlin/org/spotube/spotube/modules/welcome/WelcomeContent.kt
-@@ -28,18 +28,16 @@ import spotube.composeapp.generated.resources.welcome_step_plugins
+@@ -17,6 +17,7 @@
+ 
+ package org.spotube.spotube.modules.welcome
+ 
++import spotube.composeapp.generated.resources.sm_continue
+ import org.jetbrains.compose.resources.StringResource
+ import spotube.composeapp.generated.resources.Res
+ import spotube.composeapp.generated.resources.settings_section_appearance
+@@ -28,18 +29,16 @@ import spotube.composeapp.generated.resources.welcome_step_plugins
  import spotube.composeapp.generated.resources.welcome_step_support
  import spotube.composeapp.generated.resources.welcome_step_welcome
  
