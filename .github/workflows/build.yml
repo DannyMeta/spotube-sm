@@ -6,6 +6,9 @@ name: Build SM version
 on:
   schedule:
     - cron: '17 5 * * *'
+  # A push to this branch makes a test build; it is never published
+  push:
+    branches: [test-build]
   workflow_dispatch:
     inputs:
       version:
@@ -43,7 +46,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WANTED: ${{ inputs.version }}
-          REBUILD: ${{ inputs.rebuild }}
+          REBUILD: ${{ inputs.rebuild || github.event_name == 'push' }}
         run: |
           set -euo pipefail
           TAG="$WANTED"
