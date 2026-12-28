@@ -1,0 +1,186 @@
+name: Build SM version
+
+# Once a day: is there a new Spotube? If yes, apply our changes, build the Windows installer and publish it here.
+# The daily run only works when the repository variable AUTO_UPDATE is set to on
+# (Settings > Secrets and variables > Actions > Variables).
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Spotube version to build, e.g. v6.3.0 (empty = newest)'
+        required: false
+        type: string
+      rebuild:
+        description: 'Build again even if this version is already published'
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 'Publish the result (off = test build, installer only under Artifacts)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-sm
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Look for a new version
+    if: github.event_name != 'schedule' || vars.AUTO_UPDATE == 'on'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.version }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+          TAG="$WANTED"
+          # "latest" is Spotube's newest finished release, never a nightly or a draft
+          if [ -z "$TAG" ]; then TAG=$(gh api repos/team-spotube/spotube/releases/latest --jq .tag_name); fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Unexpected version: $TAG"; exit 1; fi
+          HAVE=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          BUILD=true
+          if grep -qxF "$TAG" <<< "$HAVE" && [ "$REBUILD" != "true" ]; then BUILD=false; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Spotube $TAG, build: $BUILD" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Windows installer
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: sm
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: team-spotube/spotube
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+          path: app
+          persist-credentials: false
+
+      - name: Apply our changes
+        shell: bash
+        run: python sm/apply_changes.py app "$GITHUB_REPOSITORY"
+
+      - name: Pack the changed source code (the licence asks for it)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd app
+          git add -A
+          git -c user.name=sm-build -c user.email=sm-build@users.noreply.github.com commit -qm "SM changes"
+          git archive --format=zip -o ../Spotube-SM-source.zip HEAD
+
+      - id: rust
+        name: Use the Rust version Spotube uses
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(grep -oE 'dtolnay/rust-toolchain@[0-9.]+' app/.github/workflows/spotube-release-binary.yml | head -1 | cut -d@ -f2 || true)
+          echo "version=${V:-stable}" >> "$GITHUB_OUTPUT"
+
+      # From here on: the same steps as Spotube's own Windows build
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.gradle/nucleus/graalvm
+          key: graalvm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/gradle/libs.versions.toml') }}
+          restore-keys: graalvm-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build the installer
+        working-directory: app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew :composeApp:packageGraalvmExe
+
+      - name: Check and rename the installer
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem app/composeApp/build/compose/binaries/main/graalvm-exe -Filter *.exe | Where-Object Name -notlike '__*' | Select-Object -First 1
+          if (-not $exe) { throw 'No installer was built' }
+          if ($exe.Length -lt 20MB) { throw "Installer is too small: $($exe.Length) bytes" }
+          Copy-Item $exe.FullName Spotube-SM-windows-setup.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: |
+            Spotube-SM-windows-setup.exe
+            Spotube-SM-source.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    # Scheduled runs have no inputs, so only an explicit "off" skips this
+    if: github.event_name == 'schedule' || inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: out
+
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          {
+            echo "Modified version of [Spotube $TAG](https://github.com/team-spotube/spotube/releases/tag/$TAG), built on $(date -u +%F). Not made or supported by the Spotube team."
+            echo
+            echo "**To update:** download \`Spotube-SM-windows-setup.exe\` below and run it."
+            echo
+            echo "## What is new in Spotube"
+            echo
+            gh api "repos/team-spotube/spotube/releases/tags/$TAG" --jq '.body // ""'
+          } > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --title "Spotube SM $TAG" --notes-file notes.md --latest
+          fi
+
+      # Also keeps the page active: GitHub pauses daily runs after 60 days without changes
+      - name: Note the version
+        run: |
+          set -euo pipefail
+          echo "- $(date -u +%F): $TAG" >> BUILDS.md
+          git add BUILDS.md
+          git -c user.name=sm-build -c user.email=sm-build@users.noreply.github.com commit -qm "Built $TAG"
+          git push
