@@ -1,0 +1,114 @@
+name: Build SM for Android (test)
+
+# Makes a test APK of Station Musicale for phones. It is never published: the file is only under Artifacts.
+# The Windows build (build.yml) is separate and does not use anything from here.
+on:
+  push:
+    branches: [android-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-sm
+  cancel-in-progress: true
+
+env:
+  # The Spotube version android/changes.patch was made for
+  TAG: v6.3.0
+
+jobs:
+  apk:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: sm
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: team-spotube/spotube
+          ref: refs/tags/${{ env.TAG }}
+          path: app
+          persist-credentials: false
+
+      # Stops here if the patch no longer fits
+      - name: Apply our changes
+        working-directory: app
+        run: git apply --whitespace=nowarn ../sm/android/changes.patch
+
+      - name: Pack the changed source code (the licence asks for it)
+        run: |
+          set -euo pipefail
+          cd app
+          git add -A
+          git -c user.name=sm-build -c user.email=sm-build@users.noreply.github.com commit -qm "SM changes"
+          git archive --format=zip -o ../Station-Musicale-android-source.zip HEAD
+
+      - id: rust
+        name: Use the Rust version Spotube uses
+        run: |
+          V=$(grep -oE 'dtolnay/rust-toolchain@[0-9.]+' app/.github/workflows/spotube-release-binary.yml | head -1 | cut -d@ -f2 || true)
+          echo "version=${V:-stable}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # Test builds only: a throwaway key with Android's well-known debug password, kept so tests install over each other
+      - uses: actions/cache@v6
+        with:
+          path: test-key.jks
+          key: android-test-key-1
+
+      - name: Sign with the test key
+        run: |
+          set -euo pipefail
+          [ -f test-key.jks ] || keytool -genkeypair -keystore test-key.jks -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SM test build"
+          cat >> app/composeApp/local.properties <<EOF
+          release.signing.storeFile=$GITHUB_WORKSPACE/test-key.jks
+          release.signing.storePassword=android
+          release.signing.keyAlias=androiddebugkey
+          release.signing.keyPassword=android
+          EOF
+
+      - name: Build the APK
+        working-directory: app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          if ! ./gradlew :composeApp:assembleStableRelease 2>&1 | tee ../build.log; then
+            E=$(grep -E '^e: |error:|What went wrong' -A2 ../build.log | sed "s#file://$GITHUB_WORKSPACE/app/composeApp/src/##" | cut -c1-300 | head -c 60000 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Build errors::$E"
+            exit 1
+          fi
+
+      - name: Check and rename the APK
+        run: |
+          set -euo pipefail
+          APK=$(find app/composeApp/build/outputs/apk -path "*elease*" -name "*.apk" -type f | head -1)
+          [ -n "$APK" ] || { echo "::error::No APK was built"; exit 1; }
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$APK"
+          cp "$APK" Station-Musicale-android-test.apk
+          ls -l Station-Musicale-android-test.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: |
+            Station-Musicale-android-test.apk
+            Station-Musicale-android-source.zip
+          if-no-files-found: error
